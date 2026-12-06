@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 WORK_SIZE = 1200  # long side of the working copy, in pixels
+FOREIGN = -999.0  # marks line chunks inside another print's box
 
 
 @dataclass
@@ -125,29 +126,35 @@ def _cut_at_corners(blob: np.ndarray, min_area: float, depth: int = 0) -> list[n
     N = len(pts)
     k = max(5, N // 60)
 
-    cuts = []
+    cuts = []  # each cut = list of line segments drawn together
     for i in pts_idx:
         P = pts[i]
+        ends = []
         for j in (i - k, i + k):
             d = P - pts[j % N]   # direction of the edge arriving at the corner -> continue it
             nd = np.linalg.norm(d)
             if nd > 0:
-                cuts.append((P, P + d / nd * diag))
+                ends.append(P + d / nd * diag)
+                cuts.append([(P, ends[-1])])
+        if len(ends) == 2:
+            # Both edges continued: lifts out a filled wedge of gap between two prints.
+            cuts.append([(P, ends[0]), (P, ends[1])])
     for a in range(len(pts_idx)):
         for b in range(a + 1, len(pts_idx)):
-            cuts.append((pts[pts_idx[a]], pts[pts_idx[b]]))
+            cuts.append([(pts[pts_idx[a]], pts[pts_idx[b]])])
 
     best, best_score = None, sol
-    for p0, p1 in cuts:
+    for segs in cuts:
         m = blob.copy()
-        cv2.line(m, tuple(int(v) for v in p0), tuple(int(v) for v in p1), 0, 3)
+        for p0, p1 in segs:
+            cv2.line(m, tuple(int(v) for v in p0), tuple(int(v) for v in p1), 0, 3)
         parts = _pieces(m, min_area)
         if len(parts) < 2:
             continue
         lost = 1 - sum(cv2.countNonZero(p) for p in parts) / cv2.countNonZero(blob)
         if lost > 0.05:
             continue
-        score = min(_solidity(p) for p in parts)
+        score = min(_solidity(_shave(p)) for p in parts)
         if score > best_score + 0.03:
             best, best_score = parts, score
     if best is None:
@@ -172,6 +179,25 @@ def _merge_rectangular(parts: list[np.ndarray]) -> list[np.ndarray]:
             if changed:
                 break
     return parts
+
+
+def _shave(part: np.ndarray) -> np.ndarray:
+    """Remove thin wedges/slivers (bits of the gap between prints) still attached to a
+    piece after splitting, so they don't stretch its fitted rectangle."""
+    cnts, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return part
+    (_, _), (w, h), _ = cv2.minAreaRect(max(cnts, key=cv2.contourArea))
+    k = max(5, int(min(w, h) * 0.08)) | 1
+    opened = cv2.morphologyEx(part, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(opened)
+    if n < 2:
+        return part
+    big = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    keep = ((lab == big) * 255).astype(np.uint8)
+    # Opening rounds corners by k/2; grow back so the rectangle fit isn't shrunk.
+    keep = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k // 3 | 1, k // 3 | 1)))
+    return cv2.bitwise_and(keep, part) if cv2.countNonZero(keep) else part
 
 
 def _split_touching(blob: np.ndarray, min_area: float) -> list[np.ndarray]:
@@ -269,6 +295,145 @@ def _split_by_seams(small: np.ndarray, rect, min_area: float, depth: int = 0) ->
     return [rect]
 
 
+def _extend_white_sides(mid_lab: np.ndarray, mid_hp: np.ndarray, rect, others: list, lid_ref=None) -> tuple:
+    """Grow a rectangle over picture areas that fade to white at the paper edge.
+
+    Blown-out skies, snow or white walls touching the edge of a print look almost
+    like the white lid, so the colour mask stops short of the real paper edge.
+    For each side we step outward one line at a time, parallel to that side, and
+    average the line over the print's full width. Averaging ~1000 pixels makes tiny
+    differences measurable: paper white vs lid white (old prints go creamy), and the
+    finer grain of photo paper vs the lid. We keep extending while lines still look
+    like paper, and stop where they match the lid seen further out.
+    """
+    box = _order_corners(cv2.boxPoints(rect).astype(np.float32))
+    tl, tr, br, bl = box
+    W = int(round(np.linalg.norm(tr - tl)))
+    H = int(round(np.linalg.norm(bl - tl)))
+    if W < 20 or H < 20:
+        return rect
+    m = int(0.6 * max(W, H))
+    dst = np.float32([[m, m], [m + W, m], [m + W, m + H], [m, m + H]])
+    M = cv2.getPerspectiveTransform(box, dst)
+    size = (W + 2 * m, H + 2 * m)
+    # Nearest-neighbour sampling: interpolation would smooth the grain we want to measure.
+    lab = cv2.warpPerspective(mid_lab, M, size, flags=cv2.INTER_NEAREST, borderValue=(-1, -1, -1))
+    hp = cv2.warpPerspective(mid_hp, M, size, flags=cv2.INTER_NEAREST, borderValue=0)
+    valid = cv2.warpPerspective(np.ones(mid_lab.shape[:2], np.uint8), M, size, flags=cv2.INTER_NEAREST)
+    blocked = np.zeros(size[::-1], np.uint8)
+    for o in others:  # never grow into another print
+        ob = cv2.perspectiveTransform(cv2.boxPoints(o).reshape(-1, 1, 2).astype(np.float32), M)
+        cv2.fillPoly(blocked, [ob.astype(np.int32)], 1)
+
+    def lines(side, inward=False):
+        """Per-line features walking outward (or inward) from a side: (lines, 4 chunks, L a b grain)."""
+        if side in "tb":
+            c0, c1 = m + int(0.06 * W), m + W - int(0.06 * W)
+            if inward:
+                depth = int(0.25 * H)
+                rows = range(m, m + depth) if side == "t" else range(m + H - 1, m + H - 1 - depth, -1)
+            else:
+                rows = range(m - 1, -1, -1) if side == "t" else range(m + H, H + 2 * m)
+            sl = [(slice(r, r + 1), slice(c0, c1)) for r in rows]
+        else:
+            r0, r1 = m + int(0.06 * H), m + H - int(0.06 * H)
+            if inward:
+                depth = int(0.25 * W)
+                cols = range(m, m + depth) if side == "l" else range(m + W - 1, m + W - 1 - depth, -1)
+            else:
+                cols = range(m - 1, -1, -1) if side == "l" else range(m + W, W + 2 * m)
+            sl = [(slice(r0, r1), slice(c, c + 1)) for c in cols]
+        feats, ok = [], []
+        for s in sl:
+            v = valid[s].ravel() > 0
+            if v.mean() < 0.5 or (not inward and blocked[s].any()):
+                break
+            px = lab[s].reshape(-1, 3)
+            g = hp[s].ravel()
+            # Features for 4 chunks along the line: a real paper edge spans the whole line,
+            # a neighbour's shadow or corner only part of it.
+            ch = []
+            bl = blocked[s].ravel() > 0
+            for idx in np.array_split(np.arange(len(v)), 4):
+                vv = v[idx]
+                if vv.sum() < 10:  # off the glass
+                    ch.append([np.nan] * 4)
+                    continue
+                if bl[idx].mean() > 0.5:  # inside another print's box
+                    ch.append([FOREIGN] * 4)
+                    continue
+                ch.append([*px[idx][vv].mean(axis=0, dtype=np.float64), g[idx][vv].std(dtype=np.float64)])
+            feats.append(ch)
+        return np.array(feats)  # (lines, 4 chunks, 4 features)
+
+    ext = {}
+    for side in "tblr":
+        f = lines(side)
+        n = len(f)
+        dim = H if side in "tb" else W
+        # Reference = lid, measured on the outer part of the search range, or (when the
+        # print sits near the edge of the glass or a neighbour) the lid measured elsewhere.
+        whole = np.nanmean(f, axis=1) if n else np.zeros((0, 4))
+        outer = whole[int(n * 0.5):]
+        if lid_ref is not None:
+            # Only trust outer lines that really look like lid (grain matches the bed-wide value).
+            outer = outer[np.abs(outer[:, 3] - lid_ref[3]) / max(lid_ref[3], 0.3) < 0.12]
+        if len(outer) >= 10:
+            ref = np.median(outer, axis=0)
+        elif lid_ref is not None:
+            ref = lid_ref
+        else:
+            ext[side] = 0
+            continue
+        noise = max(ref[3], 0.3)
+
+        def paper_chunks(ff):
+            with np.errstate(invalid="ignore"):
+                return (np.abs(ff[..., 0] - ref[0]) > 1.0) | (np.abs(ff[..., 1] - ref[1]) > 0.8) | \
+                       (np.abs(ff[..., 2] - ref[2]) > 0.8) | (np.abs(ff[..., 3] - noise) / noise > 0.15)
+
+
+        # Inward first: lines just inside the side that are bare lid across most of their
+        # length mean the box took in a strip of gap (e.g. a wedge between two prints).
+        fi = lines(side, inward=True)
+        trim = 0
+        if len(fi):
+            foreign_c = fi[..., 0] == FOREIGN           # inside a neighbour's box
+            lid_c = (~paper_chunks(fi)) & ~foreign_c     # bare lid (gap between prints)
+            not_mine = (foreign_c | lid_c).sum(axis=1) >= 3
+            i, lid_lines = 0, 0
+            while i < len(fi) and not_mine[i]:
+                lid_lines += lid_c[i].sum() >= 2
+                i += 1
+            if lid_lines >= 2:   # some real gap was crossed, not just an overlap with a neighbour
+                trim = i
+        if trim >= max(3, 0.012 * dim):
+            ext[side] = -trim
+            continue
+        if n < 12:
+            ext[side] = 0
+            continue
+        d = paper_chunks(f).sum(axis=1) >= 3  # paper across (nearly) the whole line
+        # Walk out while lines look like paper (tolerate 2-line gaps); skip the edge shadow itself.
+        last, gap = -1, 0
+        for i in range(n):
+            if d[i]:
+                last, gap = i, 0
+            else:
+                gap += 1
+                if gap > 2:
+                    break
+        grow = last + 1
+        ext[side] = grow if grow >= max(3, 0.012 * dim) else 0
+
+    if not any(ext.values()):
+        return rect
+    x0, y0, x1, y1 = m - ext["l"], m - ext["t"], m + W + ext["r"], m + H + ext["b"]
+    pts = np.float32([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).reshape(-1, 1, 2)
+    back = cv2.perspectiveTransform(pts, np.linalg.inv(M)).reshape(-1, 2)
+    return cv2.minAreaRect(back)
+
+
 def _order_corners(pts: np.ndarray) -> np.ndarray:
     s = pts.sum(axis=1)
     d = np.diff(pts, axis=1).ravel()
@@ -311,6 +476,7 @@ def detect_photos(img: np.ndarray, min_area_frac: float = 0.012, inset_frac: flo
             blob = np.zeros(mask.shape, np.uint8)
             cv2.drawContours(blob, [c], -1, 255, cv2.FILLED)
             for part in _split_touching(blob, min_area):
+                part = _shave(part)
                 pc, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 if pc:
                     pcm = max(pc, key=cv2.contourArea)
@@ -322,6 +488,32 @@ def detect_photos(img: np.ndarray, min_area_frac: float = 0.012, inset_frac: flo
     rects = []
     for c in blobs:
         rects += _split_by_seams(small, cv2.minAreaRect(c), min_area)
+
+    # Recover picture areas that fade to white at the paper edge (see _extend_white_sides).
+    if rects:
+        k = min(1.0, 2 * WORK_SIZE / max(H, W)) / scale       # small -> mid coordinates
+        mid = cv2.resize(img, (int(W * scale * k), int(H * scale * k)), interpolation=cv2.INTER_AREA)
+        mid_lab = cv2.cvtColor(mid, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = mid_lab[..., 0]
+        mid_hp = L - cv2.GaussianBlur(L, (0, 0), 1.5)
+        to_mid = lambda r: ((r[0][0] * k, r[0][1] * k), (r[1][0] * k, r[1][1] * k), r[2])
+        mids = [to_mid(r) for r in rects]
+        # Lid statistics from the uncovered part of the bed (away from prints and the frame).
+        lid = np.ones(mid.shape[:2], np.uint8)
+        b = max(3, int(min(lid.shape) * 0.02))
+        lid[:b] = 0; lid[-b:] = 0; lid[:, :b] = 0; lid[:, -b:] = 0
+        for r in mids:
+            grow = ((r[0]), (r[1][0] * 1.6 + 20, r[1][1] * 1.6 + 20), r[2])
+            cv2.fillPoly(lid, [cv2.boxPoints(grow).astype(np.int32)], 0)
+        lid_ref = None
+        if lid.sum() > 2000:
+            sel = lid > 0
+            lid_ref = np.array([*mid_lab[sel].mean(axis=0, dtype=np.float64), float(mid_hp[sel].std(dtype=np.float64))])
+        grown = []
+        for i, r in enumerate(mids):
+            g = _extend_white_sides(mid_lab, mid_hp, r, [o for j, o in enumerate(mids) if j != i], lid_ref)
+            grown.append(g)
+        rects = [((g[0][0] / k, g[0][1] / k), (g[1][0] / k, g[1][1] / k), g[2]) for g in grown]
 
     inset = max(H, W) * inset_frac
     results = []

@@ -18,6 +18,11 @@ Optional: `build_exe.bat` makes a standalone `PhotoScan.exe` you can copy to ano
 4. The app scans, splits, dates, saves, beeps, and shows thumbnails. Swap in the next prints and press Space again.
 5. If a split looks wrong, click **Undo last batch**, nudge the prints apart, and scan again.
 
+**Tip for very pale prints (snow scenes, white walls, faded prints):** the app handles white areas that
+touch the edge of a print (see below), but if a print's white is truly identical to the lid's, nothing can see
+where the paper ends. For those, lay a sheet of black paper or card over the prints before closing the lid.
+The app adapts to a dark background automatically.
+
 Click a thumbnail to rotate the saved file 90° (right-click rotates the other way). Landscape prints with a
 date imprint are turned the right way up automatically.
 
@@ -46,6 +51,7 @@ Use **Process PDF / image files…** in the app, or the command line:
 
 ## How it works
 - `detector.py`: finds each print against the white lid using colour difference plus high-resolution edges (so white-bordered prints work). It splits touching prints at inward corners and visible seams, then straightens each print with a perspective warp.
+  - **White content at the paper edge** (blown-out sky, snow): the first outline stops short where the picture fades into the lid's white. Each side is then checked line by line, parallel to the edge. Every line is averaged over the print's full width (~1,000 pixels), which makes tiny differences measurable: paper white vs lid white, and the finer grain of photo paper vs the lid. The side is moved out to where the lines match the lid, and pulled in if the box took in a strip of gap next to a neighbouring print.
 - `datestamp.py`: finds thin, locally bright, warm strokes near a corner (that's what the imprint's light exposure looks like on film), de-slants them, and decodes each digit as a 7-segment character. If Tesseract is installed it is used as a fallback.
 - `pipeline.py`: saves the JPEG (quality 95, EXIF `DateTimeOriginal` at 12:00 because imprints carry no time), sets the file date, and appends to the log.
 - `scanner.py`: drives the scanner through Windows WIA at full bed size. No Epson window appears.
