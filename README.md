@@ -49,6 +49,10 @@ Use **Process PDF / image files…** in the app, or the command line:
 .venv\Scripts\python process_folder.py "C:\Scans" "C:\Photos out" --order YMD --fallback 1995
 ```
 
+## Tests and benchmarks
+Synthetic scans with known answers live in `tests/`. `tests/bench/` reproduces every number and chart in the
+[technical write-up](https://brownbreadwine.me/projects/photoscan-splitter/): see `tests/bench/README.md`.
+
 ## How it works
 - `detector.py`: finds each print against the white lid using colour difference plus high-resolution edges (so white-bordered prints work). It splits touching prints at inward corners and visible seams, then straightens each print with a perspective warp.
   - **White content at the paper edge** (blown-out sky, snow): the first outline stops short where the picture fades into the lid's white. Each side is then checked line by line, parallel to the edge. Every line is averaged over the print's full width (~1,000 pixels), which makes tiny differences measurable: paper white vs lid white, and the finer grain of photo paper vs the lid. The side is moved out to where the lines match the lid, and pulled in if the box took in a strip of gap next to a neighbouring print.
